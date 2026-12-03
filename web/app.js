@@ -2373,7 +2373,9 @@ async function getToken(interactive, force = false) {
   }
   if (!interactive) return null;
   if (!gClientId()) throw new Error('add your Google OAuth client ID in Settings first');
-  await loadGIS();
+  // No await before requestAccessToken when Google's script is already loaded: browsers only allow the
+  // sign-in popup inside the click/key handler itself, and an await can lose that permission (Safari).
+  if (!window.google?.accounts?.oauth2) await loadGIS();
   const r = await new Promise((res, rej) => {
     const tc = google.accounts.oauth2.initTokenClient({ client_id: gClientId(), scope: DRIVE_SCOPE, include_granted_scopes: true, hint: SYNC.email || undefined, prompt: SYNC.needConsent ? 'consent' : SYNC.email ? '' : 'select_account', callback: (x) => (x.error ? rej(new Error(x.error_description || x.error)) : res(x)), error_callback: (x) => rej(new Error(x?.message || x?.type || 'sign-in was closed')) });
     tc.requestAccessToken();
