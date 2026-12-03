@@ -217,7 +217,7 @@ function load() {
 function save(silent) {
   try { localStorage.setItem(KEY, JSON.stringify(S)); }
   catch (e) { toast('Could not save — browser storage is full. Export a backup and clear old data.', { kind: 'error' }); }
-  if (typeof SYNC !== 'undefined' && SYNC.email && !SYNC.applying) scheduleSync();
+  if (typeof SYNC !== 'undefined' && SYNC.email && !SYNC.applying) { SYNC.pending = true; scheduleSync(); }
   if (typeof pushNativeReminders !== 'undefined') pushNativeReminders();
   if (!silent) render();
 }
@@ -2299,13 +2299,16 @@ const deviceName = () => (navigator.userAgentData?.platform || navigator.platfor
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const stable = (v) => JSON.stringify(v, (k, x) => (isObj(x) ? Object.keys(x).sort().reduce((o, kk) => ((o[kk] = x[kk]), o), {}) : x));
 const same = (a, b) => stable(a) === stable(b);
+let MERGE_PREFER = 'local'; // 'remote' when this device has never synced: Drive is the truth
 function merge3(b, l, r) {
   if (same(l, r)) return l;
   if (b !== undefined && same(b, l)) return r;   // only Drive changed
   if (b !== undefined && same(b, r)) return l;   // only this device changed
   if (Array.isArray(l) && Array.isArray(r)) return mergeArr(Array.isArray(b) ? b : [], l, r);
   if (isObj(l) && isObj(r)) return mergeObj(isObj(b) ? b : {}, l, r);
-  return l === undefined ? r : l;               // both changed the same value: this device wins
+  if (l === undefined) return r;
+  if (r === undefined) return l;
+  return MERGE_PREFER === 'remote' ? r : l;     // both changed the same value
 }
 function mergeObj(b, l, r) {
   const out = {};
@@ -2361,9 +2364,9 @@ function nativeToken(interactive) {
     NATIVE.requestToken(!!interactive);
   });
 }
-async function getToken(interactive) {
-  if (SYNC.token && SYNC.exp - 60000 > Date.now() && hasDriveScope(SYNC.scope)) return SYNC.token;
-  const c = cachedToken(); if (c) return c;
+async function getToken(interactive, force = false) {
+  if (!force && SYNC.token && SYNC.exp - 60000 > Date.now() && hasDriveScope(SYNC.scope)) return SYNC.token;
+  if (!force) { const c = cachedToken(); if (c) return c; }
   if (NATIVE) {
     try { const r = await nativeToken(interactive); SYNC.token = r.token; SYNC.exp = Date.now() + Number(r.expiresIn || 3300) * 1000; SYNC.scope = r.scope || 'https://www.googleapis.com/auth/drive.file'; return SYNC.token; }
     catch (e) { if (!interactive && e.needsConsent) return null; if (!interactive) return null; throw e; }
@@ -2436,8 +2439,35 @@ async function signInToDrive() {
     await firstSync();
   } catch (e) { setSyncStatus(e.scopeMissing ? 'reconnect' : 'error', e.message); toast((e.scopeMissing ? '' : 'Google sign-in failed: ') + e.message); }
 }
-async function reconnectDrive() {
-  try { SYNC.token = null; await getToken(true); rememberToken(); syncNow(); } catch (e) { setSyncStatus('reconnect', e.message); toast(e.message); }
+async function reconnectDrive({ quiet = false } = {}) {
+  if (SYNC.reconnecting) return;
+  SYNC.reconnecting = true;
+  setTimeout(() => (SYNC.reconnecting = false), 4000);
+  const old = { token: SYNC.token, exp: SYNC.exp, scope: SYNC.scope };
+  try { await getToken(true, true); rememberToken(); SYNC.reconnecting = false; syncNow(); }
+  catch (e) {
+    Object.assign(SYNC, old);
+    if (SYNC.token && SYNC.exp - 60000 > Date.now()) return; // early refresh failed but the old sign-in still works
+    setSyncStatus('reconnect', e.message); if (!quiet) toast(e.message);
+    armReconnectOnGesture();
+  }
+}
+/* Browsers only allow Google's sign-in popup right after a click or key press, so an expired (or
+   about-to-expire) sign-in is renewed on your next interaction. You already approved the app, so the
+   popup closes on its own. */
+function armReconnectOnGesture() {
+  if (SYNC.armed || NATIVE || !SYNC.email || !gClientId()) return;
+  SYNC.armed = true;
+  const handler = (e) => {
+    if (e.target?.closest?.('#modal')) return;
+    document.removeEventListener('click', handler, true);
+    document.removeEventListener('keydown', handler, true);
+    SYNC.armed = false;
+    if (SYNC.token && SYNC.exp - 5 * 60000 > Date.now()) return; // renewed meanwhile
+    reconnectDrive({ quiet: true });
+  };
+  document.addEventListener('click', handler, true);
+  document.addEventListener('keydown', handler, true);
 }
 function signOutOfDrive() {
   if (!confirm(`Stop syncing ${SYNC.email}? This device keeps its copy; you can sign in again any time.`)) return;
@@ -2492,7 +2522,8 @@ async function firstSync() {
     });
     if (choice === 'drive-cancel') { setSyncStatus('off'); return; }
     const snapshot = structuredClone(S);
-    const merged = choice === 'drive' ? remote.data : merge3(undefined, S, remote.data);
+    MERGE_PREFER = 'remote';
+    let merged; try { merged = choice === 'drive' ? remote.data : merge3(undefined, S, remote.data); } finally { MERGE_PREFER = 'local'; }
     saveBase({ rev: remote.rev, data: remote.data });
     applyMerged(merged, snapshot);
     SYNC.version = meta.version;
@@ -2502,7 +2533,7 @@ async function firstSync() {
 async function syncNow({ silentErrors = false } = {}) {
   if (!SYNC.email) return;
   if (SYNC.busy) { SYNC.again = true; return; }
-  if (!(await getToken(false))) { setSyncStatus('reconnect'); return; }
+  if (!(await getToken(false))) { setSyncStatus('reconnect'); armReconnectOnGesture(); return; }
   SYNC.busy = true; setSyncStatus('syncing');
   try {
     const snapshot = structuredClone(S);
@@ -2510,14 +2541,23 @@ async function syncNow({ silentErrors = false } = {}) {
     const base = loadBase();
     const remote = await readRemote(meta);
     let merged = snapshot;
-    if (remote && !(base && remote.rev === base.rev)) merged = merge3(base ? base.data : undefined, snapshot, remote.data);
+    if (remote && !(base && remote.rev === base.rev)) {
+      MERGE_PREFER = base ? 'local' : 'remote';
+      try { merged = merge3(base ? base.data : undefined, snapshot, remote.data); } finally { MERGE_PREFER = 'local'; }
+    }
+    SYNC.remoteRev = remote?.rev || null; SYNC.remoteDevice = remote?.device || ''; SYNC.remoteAt = remote?.updatedAt || '';
     let rev = remote?.rev;
     if (!remote || !same(merged, remote.data)) rev = await writeRemote(merged);
     else SYNC.version = meta.version;
     saveBase({ rev, data: merged });
+    if (!loadBase()) console.warn('could not store the sync base (storage full?)');
+    SYNC.localRev = rev;
     const pulled = applyMerged(merged, snapshot);
+    SYNC.pending = !same(S, merged); // edits made while uploading go up on the next round
+    if (SYNC.pending) SYNC.again = true;
     SYNC.last = Date.now();
     setSyncStatus('ok');
+    if (route.name === 'settings' && !pulled) render();
     if (pulled) toast('☁︎ Synced changes from your other devices.');
     mirrorReadable(false).catch(() => {});
   } catch (e) {
@@ -2529,13 +2569,30 @@ async function syncNow({ silentErrors = false } = {}) {
   }
 }
 const scheduleSync = debounce(() => syncNow({ silentErrors: true }), 2500);
+/* Escape hatch: make this device exactly match Drive (this device's unsynced edits are dropped). */
+async function replaceFromDrive() {
+  if (!confirm('Replace everything on this device with the copy on Google Drive? Changes on this device that haven’t synced will be lost.')) return;
+  if (!(await getToken(false))) { try { await getToken(true, true); rememberToken(); } catch (e) { toast(e.message); return; } }
+  try {
+    setSyncStatus('syncing', 'Downloading from Drive…');
+    const meta = await locateRemote(); const remote = await readRemote(meta);
+    if (!remote) { toast('There is no Daily Prophet file on this account’s Drive yet.'); setSyncStatus('ok'); return; }
+    SYNC.applying = true; S = remote.data; migrate(); localStorage.setItem(KEY, JSON.stringify(S)); SYNC.applying = false;
+    saveBase({ rev: remote.rev, data: remote.data }); SYNC.version = meta.version; SYNC.remoteRev = remote.rev; SYNC.localRev = remote.rev; SYNC.pending = false;
+    SYNC.remoteDevice = remote.device || ''; SYNC.remoteAt = remote.updatedAt || ''; SYNC.last = Date.now();
+    if (JL.key) await unlockWith(JL.key);
+    setSyncStatus('ok'); render(); toast('This device now matches Google Drive.');
+  } catch (e) { setSyncStatus('error', e.message); toast(e.message); }
+}
 async function pollRemote() {
-  if (!SYNC.email || SYNC.busy || document.visibilityState !== 'visible' || !SYNC.fileId) return;
-  if (!(await getToken(false))) { setSyncStatus('reconnect'); return; }
+  if (!SYNC.email || SYNC.busy || document.visibilityState !== 'visible') return;
+  if (!NATIVE && SYNC.token && SYNC.exp - Date.now() < 5 * 60000) armReconnectOnGesture(); // renew early on next click
+  if (!(await getToken(false))) { setSyncStatus('reconnect'); armReconnectOnGesture(); return; }
+  if (!SYNC.fileId || SYNC.pending) { syncNow({ silentErrors: true }); return; }
   try {
     const m = await (await gfetch(`${DRIVE}/${SYNC.fileId}?fields=version`)).json();
     if (m.version !== SYNC.version) syncNow({ silentErrors: true });
-  } catch (e) { if (e.status === 404) { SYNC.fileId = null; syncNow({ silentErrors: true }); } else if (e.status === 401) setSyncStatus('reconnect'); }
+  } catch (e) { if (e.status === 404) { SYNC.fileId = null; syncNow({ silentErrors: true }); } else if (e.status === 401) { SYNC.token = null; localStorage.removeItem('dp.gtoken'); setSyncStatus('reconnect'); armReconnectOnGesture(); } }
 }
 /* Readable copy (Markdown + CSV) beside the sync file, at most every 6 hours or on demand. */
 async function mirrorReadable(force) {
@@ -2571,10 +2628,22 @@ function setSyncStatus(status, detail = '') {
   SYNC.status = status; SYNC.detail = detail;
   const b = $('#syncBadge'); if (!b) return;
   const map = { off: ['☁︎', 'Not syncing', 'Sign in to Google Drive in Settings'], syncing: ['⟳', 'Syncing…', detail || 'Talking to Google Drive'], ok: ['☁︎', 'Synced', `${SYNC.email}${SYNC.last ? ' · ' + new Date(SYNC.last).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : ''}`], reconnect: ['⚠︎', 'Reconnect', detail || 'Google sign-in expired — click to reconnect'], error: ['⚠︎', 'Sync error', detail] };
-  const [icon, label, tip] = map[status] || map.off;
+  let [icon, label, tip] = map[status] || map.off;
+  if (status === 'reconnect' && SYNC.pending) label = 'Not synced';
   b.innerHTML = `<span class="${status === 'syncing' ? 'spin' : ''}">${icon}</span> <span>${label}</span>`;
   b.title = tip; b.dataset.state = status;
+  renderSyncBanner();
   if (route.name === 'settings' && !SYNC.applying) { const el = $('#syncState'); if (el) el.textContent = `${label}${tip && status !== 'ok' ? ' — ' + tip : status === 'ok' ? ' · ' + tip : ''}`; }
+}
+function renderSyncBanner() {
+  let el = document.getElementById('syncBanner');
+  const show = SYNC.email && (SYNC.status === 'reconnect' || SYNC.status === 'error');
+  if (!show) { el?.remove(); return; }
+  if (!el) { el = document.createElement('div'); el.id = 'syncBanner'; el.dataset.act = 'sync-badge'; document.body.prepend(el); }
+  el.className = 'sync-banner';
+  el.innerHTML = SYNC.status === 'reconnect'
+    ? `☁︎ <b>Sync paused</b> — Google sign-in expired. ${NATIVE ? 'Tap to reconnect.' : 'Click anywhere to reconnect'}${SYNC.pending ? '; your changes are saved here and will upload' : ''}.`
+    : `⚠︎ <b>Sync error</b> — ${esc(SYNC.detail || 'could not reach Google Drive')}. Tap to retry.`;
 }
 function syncSettingsCard() {
   const cid = gClientId();
@@ -2583,7 +2652,16 @@ function syncSettingsCard() {
     ${!ok ? `<p class="small" style="color:var(--warn)"><b>Open the app at <a href="http://localhost:4317">http://localhost:4317</a> to sync.</b> Google sign-in doesn’t work when the page is opened as a file (${esc(location.protocol)}). Double-click <code>serve.command</code> in the DailyProphet folder to start it. This browser keeps separate data per address — use Backup / Restore below to bring this copy across.</p>` : ''}
     ${SYNC.email ? `<div class="row wrap"><span>Signed in as <b>${esc(SYNC.email)}</b></span><span class="faint small" id="syncState"></span></div>
       ${SYNC.status === 'reconnect' ? `<div class="row wrap" style="margin-top:8px"><button class="primary" data-act="sync-badge">Reconnect to Google Drive</button><span class="small" style="color:var(--warn)">${esc(SYNC.detail || 'Sign-in expired.')}</span></div>` : ''}
-      <div class="row wrap" style="margin-top:10px"><button class="primary" data-act="sync-now">⟳ Sync now</button><button data-act="sync-mirror">Write readable copy now</button><button data-act="sync-signout">Sign out</button></div>
+      <div class="row wrap" style="margin-top:10px"><button class="primary" data-act="sync-now">⟳ Sync now</button><button data-act="sync-mirror">Write readable copy now</button><button data-act="sync-replace">⬇ Replace this device with Drive’s copy</button><button data-act="sync-signout">Sign out</button></div>
+      <details class="small" style="margin-top:10px" open><summary class="muted">Sync details — compare these on each device</summary>
+        <table class="simple" style="margin-top:6px">
+          <tr><td class="muted">Google account</td><td><b>${esc(SYNC.email)}</b></td></tr>
+          <tr><td class="muted">Drive file</td><td><code>${esc(SYNC.fileId || '— (not found yet)')}</code></td></tr>
+          <tr><td class="muted">Drive revision</td><td><code>${esc(SYNC.remoteRev || '—')}</code>${SYNC.remoteDevice ? ` · last written by ${esc(SYNC.remoteDevice)}` : ''}${SYNC.remoteAt ? ` · ${esc(new Date(SYNC.remoteAt).toLocaleString())}` : ''}</td></tr>
+          <tr><td class="muted">This device</td><td>${esc(deviceName())} · last synced ${SYNC.last ? esc(new Date(SYNC.last).toLocaleTimeString()) : 'not yet this session'} · base <code>${esc(loadBase()?.rev || 'none')}</code>${SYNC.pending ? ' · <b style="color:var(--warn)">unsynced changes</b>' : ''}</td></tr>
+          <tr><td class="muted">App version</td><td><code>${esc(document.querySelector('script[src^="app.js"]')?.getAttribute('src')?.split('v=')[1] || '?')}</code> · ${esc(location.origin)}</td></tr>
+        </table>
+        <div class="faint">Both devices should show the same account, Drive file and (after syncing) the same revision.</div></details>
       <p class="muted small">Syncs a few seconds after each change, when you come back to the tab, and every 45 seconds. Data lives in <b>My Drive › DailyProphet</b>: <code>${SYNC_FILE}</code> plus Markdown/CSV copies (refreshed every 6 hours). Locked journal entries stay encrypted on Drive.</p>`
     : `<p class="muted small">Sign in with Google to keep this app in sync on every device you open it on. Your Google email is the profile: each account gets its own data, on Drive and in the browser.</p>
       ${NATIVE ? '' : `<label class="field" style="max-width:520px">OAuth client ID (Web application)<input data-input="gclient" value="${esc(cid)}" placeholder="1234…apps.googleusercontent.com"></label>`}
@@ -2792,6 +2870,7 @@ document.addEventListener('click', async (e) => {
     'sync-now': () => syncNow(),
     'sync-mirror': () => mirrorReadable(true).catch((e) => toast('Could not write readable copy: ' + e.message)),
     'sync-signout': () => signOutOfDrive(),
+    'sync-replace': () => replaceFromDrive(),
     'sync-merge-choice': () => SYNC.mergeChoice && SYNC.mergeChoice(),
     'sync-badge': () => { if (SYNC.status === 'reconnect') reconnectDrive(); else if (SYNC.email) syncNow(); else location.hash = '#/settings'; },
     'bulk-add': () => bulkAddModal(id),
@@ -3027,7 +3106,10 @@ reminderTick();
 setInterval(reminderTick, 20000);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { reminderTick(); render(); if (SYNC.email) syncNow({ silentErrors: true }); } });
 setSyncStatus(SYNC.email ? 'syncing' : 'off');
-if (SYNC.email && syncOriginOK()) { cachedToken() ? syncNow({ silentErrors: true }) : setSyncStatus('reconnect'); }
+if (SYNC.email && syncOriginOK()) {
+  if (!NATIVE && gClientId()) loadGIS().catch(() => {});
+  if (NATIVE || cachedToken()) syncNow({ silentErrors: true }); else { setSyncStatus('reconnect'); armReconnectOnGesture(); }
+}
 setInterval(pollRemote, 45000);
 takeNativeActions(); pushNativeReminders();
 window.addEventListener('online', () => SYNC.email && syncNow({ silentErrors: true }));
