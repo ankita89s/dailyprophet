@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Daily Prophet</title>
+<script>
+  // Apply the saved theme before first paint: system (default) | time | light | dark.
+  (function () {
+    var t = localStorage.getItem('dp.theme');
+    if (t === 'time') {
+      var d = new Date(), hm = ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
+      var dk = localStorage.getItem('dp.themeDark') || '19:00', lt = localStorage.getItem('dp.themeLight') || '07:00';
+      t = (dk > lt ? (hm >= dk || hm < lt) : (hm >= dk && hm < lt)) ? 'dark' : 'light';
+    }
+    if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+  })();
+</script>
+<link rel="stylesheet" href="styles.css?v=26">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🦉</text></svg>">
+</head>
+<body>
+<div class="app">
+  <nav class="nav" aria-label="Main">
+    <div class="brand"><span class="brand-mark">🦉</span><span class="brand-name">Daily Prophet</span></div>
+    <a href="#/today" data-route="today"><span class="ni">☀️</span><span class="nl">Today</span></a>
+    <a href="#/lists" data-route="lists"><span class="ni">☑️</span><span class="nl">Lists</span></a>
+    <a href="#/goals" data-route="goals"><span class="ni">🎯</span><span class="nl">Goals</span></a>
+    <a href="#/habits" data-route="habits"><span class="ni">✅</span><span class="nl">Habits</span></a>
+    <a href="#/journal" data-route="journal"><span class="ni">📓</span><span class="nl">Journal</span></a>
+    <a href="#/library" data-route="library"><span class="ni">📚</span><span class="nl">Library</span></a>
+    <a href="#/recipes" data-route="recipes"><span class="ni">🍲</span><span class="nl">Recipes</span></a>
+    <a href="#/periods" data-route="periods"><span class="ni">🌸</span><span class="nl">Cycle</span></a>
+    <a href="#/settings" data-route="settings"><span class="ni">⚙️</span><span class="nl">Settings</span></a>
+    <div class="nav-spacer"></div>
+    <button class="theme-toggle sync-badge" id="syncBadge" type="button" data-act="sync-badge">☁︎ <span>Not syncing</span></button>
+    <button class="theme-toggle" id="themeToggle" type="button" title="Theme: follows system">◐ <span>System</span></button>
+  </nav>
+  <main id="main" tabindex="-1"></main>
+</div>
+
+<div id="toasts" aria-live="polite"></div>
+<div id="tip" role="tooltip" hidden></div>
+<dialog id="modal"><form method="dialog" id="modalForm"></form></dialog>
+
+<script src="config.js?v=26"></script>
+<script src="app.js?v=26"></script>
+</body>
+</html>
